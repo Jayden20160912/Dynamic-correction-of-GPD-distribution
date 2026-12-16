@@ -2,10 +2,12 @@
 Export the trained GPD-mixture model for QuantConnect.
 
 Reads   <artifacts>/gpd_model.pt  and  <artifacts>/preprocess.json
-Writes  gpd_mixture_model.json  (network weights + preprocessing statistics, plain JSON)
+        <artifacts>/pu_model.pt   and  <artifacts>/pu_meta.json   (optional: exceedance network)
+Writes  gpd_mixture_model.json  (network weights + preprocessing statistics, plain JSON;
+        the exceedance network p_u(x) = P(L > u | x) is stored under the key "pu")
 
-Then checks that the numpy forward pass in main.py gives the same five parameters as the
-PyTorch model on random inputs, so what runs on QuantConnect is exactly the trained model.
+Then checks that the numpy forward passes in main.py give the same outputs as the
+PyTorch models on random inputs, so what runs on QuantConnect is exactly the trained model.
 
 Usage (run locally, needs torch):
     python export_model_for_qc.py --artifacts ../artifacts
@@ -73,11 +75,28 @@ class GateMixtureGPDNet(nn.Module):
         return torch.stack([xi_b, beta_b, xi_h, beta_h, pi], dim=1)
 
 
+class ExceedanceNet(nn.Module):
+    """Stage 1: Linear(13,224,no bias)-BN-ReLU-Linear(224,88,no bias)-BN-ReLU-Linear(88,1) -> sigmoid."""
+    def __init__(self, input_dim=13, hidden_units=(224, 88)):
+        super().__init__()
+        h1, h2 = hidden_units
+        self.trunk = nn.Sequential(
+            nn.Linear(input_dim, h1, bias=False), KerasBatchNorm1d(h1), nn.ReLU(),
+            nn.Linear(h1, h2, bias=False), KerasBatchNorm1d(h2), nn.ReLU(),
+        )
+        self.out = nn.Linear(h2, 1, bias=True)
+
+    def forward(self, x):
+        return torch.sigmoid(self.out(self.trunk(x))).squeeze(-1)
+
+
 def load_main_module():
     """Import main.py outside QuantConnect by stubbing the AlgorithmImports module."""
     stub = types.ModuleType("AlgorithmImports")
     stub.QCAlgorithm = object
     sys.modules.setdefault("AlgorithmImports", stub)
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))          # main.py imports gpd_core.py from the same folder
     spec = importlib.util.spec_from_file_location("qc_main", HERE / "main.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -115,6 +134,27 @@ def main():
         },
         "weights": {k: v.detach().cpu().double().numpy().tolist() for k, v in state.items()},
     }
+
+    # ---- optional stage-1 exceedance network p_u(x) = P(L > u | x) ----
+    pu_net = None
+    if (art / "pu_model.pt").exists():
+        pu_meta = json.loads((art / "pu_meta.json").read_text())
+        if pu_meta.get("preprocess_file", "preprocess.json") != "preprocess.json":
+            raise SystemExit("pu model uses a different preprocessing file; export it separately")
+        pu_state = torch.load(art / pu_meta.get("model_file", "pu_model.pt"),
+                              map_location="cpu", weights_only=True)
+        pu_net = ExceedanceNet(len(meta["feature_names"]), tuple(pu_meta["hidden_units"]))
+        pu_net.load_state_dict(pu_state, strict=True)
+        pu_net.eval()
+        export["pu"] = {
+            "bn_eps": float(pu_meta.get("batchnorm", {}).get("eps", BN_EPS)),
+            "fit_exceedance_rate": pu_meta.get("fit_exceedance_rate"),
+            "weights": {k: v.detach().cpu().double().numpy().tolist() for k, v in pu_state.items()},
+        }
+        print(f"included exceedance network p_u ({len(pu_state)} tensors, "
+              f"fit exceedance rate {pu_meta.get('fit_exceedance_rate'):.4f})")
+    else:
+        print("no pu_model.pt found -> exported WITHOUT the exceedance network")
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(export))
@@ -137,6 +177,17 @@ def main():
     if np.max(rel) > 1e-4:
         raise SystemExit("MISMATCH between numpy and torch forward pass")
     print("OK: numpy forward pass matches the PyTorch model")
+
+    if pu_net is not None:
+        with torch.no_grad():
+            p_torch = pu_net(x_t).double().numpy()
+        p_np = model.exceedance_prob(X)
+        rel = float(np.max(np.abs(p_np - p_torch) / np.maximum(p_torch, 1e-12)))
+        print(f"p_u: max relative difference numpy vs torch {rel:.2e}; "
+              f"p_u range on random inputs {p_np.min():.4f} .. {p_np.max():.4f}")
+        if rel > 1e-4:
+            raise SystemExit("MISMATCH between numpy and torch p_u forward pass")
+        print("OK: numpy p_u forward pass matches the PyTorch model")
 
 
 if __name__ == "__main__":
